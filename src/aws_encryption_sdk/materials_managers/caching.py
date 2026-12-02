@@ -13,11 +13,12 @@ from ..caches import (
     build_encryption_materials_cache_key,
 )
 from ..caches.base import CryptoMaterialsCache
+from ..caches.local import LocalCryptoMaterialsCache
 from ..exceptions import CacheKeyError
 from ..internal.defaults import MAX_BYTES_PER_KEY, MAX_MESSAGES_PER_KEY
 from ..internal.str_ops import to_bytes
 from ..key_providers.base import MasterKeyProvider
-from . import EncryptionMaterialsRequest
+from . import EncryptionMaterialsRequest, StreamByteAccounting
 from .base import CryptoMaterialsManager
 from .default import DefaultCryptoMaterialsManager
 
@@ -66,6 +67,16 @@ class CachingCryptoMaterialsManager(CryptoMaterialsManager):
     :param int max_bytes_encrypted: Maximum number of bytes that a cache entry may be used
         to process (optional)
     :param bytes partition_name: Partition name to use for this instance (optional)
+    :param bool stream_byte_accounting: Enable reserve-and-settle byte accounting for
+        streaming encryption requests that explicitly declare ``source_length`` with a
+        positive ``frame_length``.  When ``True``, ``cache`` must be a
+        :class:`aws_encryption_sdk.caches.local.LocalCryptoMaterialsCache`; any other
+        cache raises :class:`TypeError`.  Enabled streams reserve the declared byte cap
+        and one message slot when materials are claimed and return the unused bytes when
+        the stream reaches EOF, is closed, or fails.  Direct
+        :meth:`get_encryption_materials` calls share the same per-entry quota and count
+        their declared bytes and one message immediately.  Defaults to ``False``, which
+        preserves the historical caching behavior exactly.
     """
 
     cache = attr.ib(validator=attr.validators.instance_of(CryptoMaterialsCache))
@@ -83,9 +94,16 @@ class CachingCryptoMaterialsManager(CryptoMaterialsManager):
     backing_materials_manager = attr.ib(
         default=None, validator=attr.validators.optional(attr.validators.instance_of(CryptoMaterialsManager))
     )
+    stream_byte_accounting = attr.ib(default=False, validator=attr.validators.instance_of(bool))
 
     def __attrs_post_init__(self):
         """Applies post-processing which cannot be handled by attrs."""
+        if self.stream_byte_accounting and not isinstance(self.cache, LocalCryptoMaterialsCache):
+            raise TypeError(
+                "stream_byte_accounting=True requires a LocalCryptoMaterialsCache cache instance; "
+                "received {cache_type}".format(cache_type=type(self.cache).__name__)
+            )
+
         if self.max_messages_encrypted < 1:
             raise ValueError("max_messages_encrypted cannot be less than 1")
 
@@ -166,26 +184,62 @@ class CachingCryptoMaterialsManager(CryptoMaterialsManager):
 
         return True
 
+    def _build_inner_encryption_request(self, request):
+        """Builds the cache-key/backing request that strips per-message plaintext info.
+
+        The resulting encryption materials may be used to encrypt multiple plaintexts.
+
+        :param request: Original encryption materials request
+        :type request: aws_encryption_sdk.materials_managers.EncryptionMaterialsRequest
+        :rtype: aws_encryption_sdk.materials_managers.EncryptionMaterialsRequest
+        """
+        return EncryptionMaterialsRequest(
+            encryption_context=request.encryption_context,
+            frame_length=request.frame_length,
+            algorithm=request.algorithm,
+            commitment_policy=request.commitment_policy,
+        )
+
     def get_encryption_materials(self, request):
         """Provides encryption materials appropriate for the request.
+
+        When ``stream_byte_accounting`` is disabled (the default), this behaves exactly
+        as the historical caching CMM.  When enabled, requests carrying a
+        :class:`~aws_encryption_sdk.materials_managers.StreamByteAccounting` handle for a
+        stream that explicitly declared a non-negative ``source_length`` with
+        ``frame_length > 0`` use the reserve-and-settle protocol; other stream requests
+        always receive fresh, uncached materials; and direct calls share the same
+        per-entry quota with immediate one-shot accounting.
 
         :param request: Encryption materials request
         :type request: aws_encryption_sdk.materials_managers.EncryptionMaterialsRequest
         :returns: encryption materials
         :rtype: aws_encryption_sdk.materials_managers.EncryptionMaterials
         """
+        if not self.stream_byte_accounting:
+            return self._get_encryption_materials_legacy(request)
+
+        accounting = getattr(request, "byte_accounting", None)
+        if isinstance(accounting, StreamByteAccounting) and accounting.eligible:
+            return self._get_accounted_stream_materials(request, accounting)
+        if isinstance(accounting, StreamByteAccounting):
+            # A stream without an explicit non-negative byte cap or with frame_length=0
+            # does not participate in byte accounting reuse: always use fresh materials
+            # and never populate the cache for it.
+            _LOGGER.debug("Stream request is not eligible for byte accounting; using fresh materials")
+            return self.backing_materials_manager.get_encryption_materials(request)
+
+        return self._get_direct_accounted_materials(request)
+
+    def _get_encryption_materials_legacy(self, request):
+        """Historical cache-first encryption materials acquisition (flag disabled)."""
         if not self._should_cache_encryption_request(request):
             return self.backing_materials_manager.get_encryption_materials(request)
 
         # Inner request strips any information about the plaintext from the actual request.
         # This is done because the resulting encryption materials may be used to encrypt
         #  multiple plaintexts.
-        inner_request = EncryptionMaterialsRequest(
-            encryption_context=request.encryption_context,
-            frame_length=request.frame_length,
-            algorithm=request.algorithm,
-            commitment_policy=request.commitment_policy,
-        )
+        inner_request = self._build_inner_encryption_request(request)
         cache_key = build_encryption_materials_cache_key(partition=self.partition_name, request=inner_request)
 
         # Attempt to retrieve from cache
@@ -214,6 +268,139 @@ class CachingCryptoMaterialsManager(CryptoMaterialsManager):
             plaintext_length=request.plaintext_length,
             entry_hints=CryptoMaterialsCacheEntryHints(lifetime=self.max_age),
         )
+        return new_result
+
+    def _bind_stream_settlement(self, accounting, entry, declared_bytes):
+        """Binds a stream accounting handle to settlement of a specific cache entry.
+
+        The settlement callback closes over the exact entry object claimed, so a later
+        expiry, clear, or eviction (and a newer entry reusing the same cache key) cannot
+        redirect the stream's settlement.
+
+        :param StreamByteAccounting accounting: Per-stream accounting handle
+        :param CryptoMaterialsCacheEntry entry: The exact entry that admitted the stream
+        :param int declared_bytes: The reserved byte cap (``source_length``)
+        """
+
+        def settle(actual_bytes):
+            entry.settle_stream_reservation(declared_bytes=declared_bytes, actual_bytes=actual_bytes)
+
+        accounting.activate(settle_callback=settle)
+
+    def _get_accounted_stream_materials(self, request, accounting):
+        """Acquires materials for an eligible byte-accounted stream.
+
+        The stream reserves its declared byte cap and one message slot against an
+        admissible cache entry.  If no entry can admit the reservation, fresh materials
+        are fetched from the backing CMM; the commit step decides whether the new
+        materials may be cached based on the current entry's active streams and on cache
+        generations around the (potentially slow) backing lookup.
+
+        :param request: Encryption materials request
+        :type request: aws_encryption_sdk.materials_managers.EncryptionMaterialsRequest
+        :param StreamByteAccounting accounting: The stream's accounting handle
+        :returns: encryption materials
+        :rtype: aws_encryption_sdk.materials_managers.EncryptionMaterials
+        """
+        declared_bytes = accounting.declared_length
+        inner_request = self._build_inner_encryption_request(request)
+        cache_key = build_encryption_materials_cache_key(partition=self.partition_name, request=inner_request)
+
+        # Fast path: reserve against the current entry without calling the backing CMM.
+        cache_entry = self.cache.try_claim_stream(
+            cache_key=cache_key,
+            declared_bytes=declared_bytes,
+            max_bytes_encrypted=self.max_bytes_encrypted,
+            max_messages_encrypted=self.max_messages_encrypted,
+            max_age=self.max_age,
+        )
+        if cache_entry is not None:
+            self._bind_stream_settlement(accounting, cache_entry, declared_bytes)
+            return cache_entry.value
+
+        # Quota miss / cache miss / expired: fetch fresh materials outside any cache lock
+        # so other threads can claim materials or clear the cache while we wait.
+        generation = self.cache.generation
+        new_result = self.backing_materials_manager.get_encryption_materials(inner_request)
+
+        if not new_result.algorithm.safe_to_cache():
+            accounting.activate(settle_callback=None)
+            return new_result
+
+        committed_entry, status = self.cache.commit_stream_claim(
+            cache_key=cache_key,
+            encryption_materials=new_result,
+            declared_bytes=declared_bytes,
+            max_bytes_encrypted=self.max_bytes_encrypted,
+            max_messages_encrypted=self.max_messages_encrypted,
+            max_age=self.max_age,
+            entry_hints=CryptoMaterialsCacheEntryHints(lifetime=self.max_age),
+            expected_generation=generation,
+        )
+        if committed_entry is not None:
+            self._bind_stream_settlement(accounting, committed_entry, declared_bytes)
+            return committed_entry.value
+
+        # Cache was cleared during the backing lookup, the displaced entry still has active
+        # streams, or the cap exceeds the byte limit: the fresh materials serve this
+        # stream only and no quota is settled against a cache entry.
+        _LOGGER.debug("Stream materials used one-shot without cache accounting: %s", status)
+        accounting.activate(settle_callback=None)
+        return new_result
+
+    def _get_direct_accounted_materials(self, request):
+        """Acquires materials for a direct ``get_encryption_materials`` call in accounting mode.
+
+        The declared ``plaintext_length`` bytes and one message are counted immediately
+        against the same used-plus-reserved quota that accounting streams consume.  When
+        the current entry cannot admit the use, fresh materials are fetched and committed
+        under the same active-stream / clear-generation rules as stream claims.
+
+        :param request: Encryption materials request
+        :type request: aws_encryption_sdk.materials_managers.EncryptionMaterialsRequest
+        :returns: encryption materials
+        :rtype: aws_encryption_sdk.materials_managers.EncryptionMaterials
+        """
+        if not self._should_cache_encryption_request(request):
+            return self.backing_materials_manager.get_encryption_materials(request)
+
+        declared_length = request.plaintext_length
+        inner_request = self._build_inner_encryption_request(request)
+        cache_key = build_encryption_materials_cache_key(partition=self.partition_name, request=inner_request)
+
+        cache_entry = self.cache.try_record_direct(
+            cache_key=cache_key,
+            plaintext_length=declared_length,
+            max_bytes_encrypted=self.max_bytes_encrypted,
+            max_messages_encrypted=self.max_messages_encrypted,
+            max_age=self.max_age,
+        )
+        if cache_entry is not None:
+            return cache_entry.value
+
+        generation = self.cache.generation
+        new_result = self.backing_materials_manager.get_encryption_materials(inner_request)
+
+        if not new_result.algorithm.safe_to_cache():
+            return new_result
+
+        committed_entry, _status = self.cache.commit_direct_claim(
+            cache_key=cache_key,
+            encryption_materials=new_result,
+            plaintext_length=declared_length,
+            max_bytes_encrypted=self.max_bytes_encrypted,
+            max_messages_encrypted=self.max_messages_encrypted,
+            max_age=self.max_age,
+            entry_hints=CryptoMaterialsCacheEntryHints(lifetime=self.max_age),
+            expected_generation=generation,
+        )
+        if committed_entry is not None:
+            # COMMITTED: the new entry wraps new_result.  COMMIT_CLAIMED (a concurrent
+            # caller populated/admitted the entry while we fetched): use that entry's
+            # materials so the returned materials match the quota that was recorded.
+            return committed_entry.value
+        # Cleared during the lookup, blocked by active streams, or over the byte limit:
+        # the fresh materials are used for this direct call only.
         return new_result
 
     def decrypt_materials(self, request):

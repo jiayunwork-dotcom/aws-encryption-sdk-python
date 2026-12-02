@@ -2,6 +2,23 @@
 Changelog
 *********
 
+Unreleased
+==========
+
+Features
+-----------
+* feat: add ``stream_byte_accounting`` to ``CachingCryptoMaterialsManager``.
+  When enabled (and only with a ``LocalCryptoMaterialsCache``), framed streaming
+  encryption requests that explicitly declare ``source_length=N`` reserve ``N`` bytes
+  and one message slot against the cached entry's
+  ``max_bytes_encrypted``/``max_messages_encrypted`` quota and settle with the number of
+  bytes actually handed to the framing encryptor at EOF, ``close()``, or failure,
+  returning the unused reservation.  Direct ``get_encryption_materials`` calls share
+  the same quota with immediate one-shot accounting; frames that would exceed ``N``
+  are not encrypted and raise ``CustomMaximumValueExceeded``, after which ``read()``
+  raises ``ValueError``.  The option defaults to ``False`` and preserves the previous
+  behavior and ciphertext format.
+
 4.0.7 -- 2026-08-31
 ===================
 

@@ -1,5 +1,14 @@
 .. include:: ../README.rst
 
+*************
+Usage Guides
+*************
+
+.. toctree::
+    :maxdepth: 1
+
+    stream_byte_accounting
+
 *******
 Modules
 *******

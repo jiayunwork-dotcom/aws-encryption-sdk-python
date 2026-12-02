@@ -55,7 +55,11 @@ from aws_encryption_sdk.internal.utils.commitment import (
 )
 from aws_encryption_sdk.internal.utils.signature import SignaturePolicy, validate_signature_policy_on_decrypt
 from aws_encryption_sdk.key_providers.base import MasterKeyProvider
-from aws_encryption_sdk.materials_managers import DecryptionMaterialsRequest, EncryptionMaterialsRequest
+from aws_encryption_sdk.materials_managers import (
+    DecryptionMaterialsRequest,
+    EncryptionMaterialsRequest,
+    StreamByteAccounting,
+)
 from aws_encryption_sdk.materials_managers.base import CryptoMaterialsManager
 from aws_encryption_sdk.materials_managers.default import DefaultCryptoMaterialsManager
 from aws_encryption_sdk.structures import MessageHeader
@@ -338,26 +342,40 @@ class _EncryptionStream(io.IOBase):
         _LOGGER.debug("Stream read called, requesting %d bytes", b)
         output = io.BytesIO()
 
-        if not self._message_prepped:
-            self._prep_message()
+        try:
+            if not self._message_prepped:
+                self._prep_message()
 
-        if self.closed:  # dynamic values confuse pylint: disable=using-constant-test
-            raise ValueError("I/O operation on closed file")
+            if self.closed:  # dynamic values confuse pylint: disable=using-constant-test
+                raise ValueError("I/O operation on closed file")
 
-        if b >= 0:
-            self._read_bytes(b)
-            output.write(self.output_buffer[:b])
-            self.output_buffer = self.output_buffer[b:]
-        else:
-            while True:
-                line = self.readline()
-                if not line:
-                    break
-                output.write(line)
+            if b >= 0:
+                self._read_bytes(b)
+                output.write(self.output_buffer[:b])
+                self.output_buffer = self.output_buffer[b:]
+            else:
+                while True:
+                    line = self.readline()
+                    if not line:
+                        break
+                    output.write(line)
+        except Exception:
+            # Give subclasses a chance to release per-message resources (e.g. return
+            # unused byte-accounting reservations) before the error propagates.
+            self._on_read_error()
+            raise
 
         self.bytes_read += output.tell()
         _LOGGER.debug("Returning %d bytes of %d bytes requested", output.tell(), b)
         return output.getvalue()
+
+    def _on_read_error(self):
+        """Hook invoked when :meth:`read` fails after the stream was prepared.
+
+        The base implementation does nothing; encryption streams with byte accounting
+        settle their reservation here so an error returns unused quota promptly.
+        """
+        return None
 
     def tell(self):
         """Returns the current position in the stream."""
@@ -511,6 +529,9 @@ class StreamEncryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
 
         self.content_type = aws_encryption_sdk.internal.utils.content_type(self.config.frame_length)
         self._bytes_encrypted = 0
+        # Per-stream declared-byte accounting handle; created in _prep_message when the
+        # materials request is built.  None for streams that never reach preparation.
+        self._stream_accounting = None
 
         if self.config.frame_length == 0 and (
             self.config.source_length is not None and self.config.source_length > MAX_NON_FRAMED_SIZE
@@ -549,6 +570,15 @@ class StreamEncryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
             plaintext_length=plaintext_length,
             commitment_policy=self.config.commitment_policy,
         )
+        # Every encryption stream carries a byte-accounting handle.  An accounting-enabled
+        # CMM activates it (reserve + settle); the default CMM and the flag-off caching
+        # CMM ignore it.  The declared cap is the explicitly configured source_length,
+        # not the length derived by seeking the source stream.
+        self._stream_accounting = StreamByteAccounting(
+            declared_length=self.config.source_length,
+            frame_length=self.config.frame_length,
+        )
+        encryption_materials_request.byte_accounting = self._stream_accounting
         self._encryption_materials = self.config.materials_manager.get_encryption_materials(
             request=encryption_materials_request
         )
@@ -792,6 +822,7 @@ class StreamEncryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
             current_plaintext_length = len(plaintext)
             is_final_frame = finalize and current_plaintext_length < self.config.frame_length
             bytes_in_frame = min(current_plaintext_length, self.config.frame_length)
+            self._check_declared_length_cap(bytes_in_frame)
             _LOGGER.debug(
                 "Writing %d bytes into%s frame %d",
                 bytes_in_frame,
@@ -818,7 +849,63 @@ class StreamEncryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
             if self.signer is not None:
                 output += serialize_footer(self.signer)
             self.__message_complete = True
+            # All plaintext has been handed to the framing encryptor: settle the
+            # declared-byte reservation now and return the unused portion to the cache.
+            self._settle_stream_byte_accounting()
         return output
+
+    def _settle_stream_byte_accounting(self):
+        """Settles this stream's byte accounting exactly once with the number of plaintext
+        bytes actually handed to the framing encryptor.  Bytes passed to the framer count
+        as used even if a later frame operation fails.
+        """
+        accounting = self._stream_accounting
+        if accounting is not None:
+            accounting.settle(self._bytes_encrypted)
+
+    def _on_read_error(self):
+        """Releases byte-accounting reservations when a read fails."""
+        self._settle_stream_byte_accounting()
+
+    def _check_declared_length_cap(self, bytes_in_frame):
+        """Enforces the explicitly declared ``source_length`` cap at frame granularity.
+
+        A frame that would make the total plaintext handed to the framing encryptor exceed
+        the declared non-negative cap is not encrypted at all.  The stream's reservation is
+        settled with the bytes already consumed and the stream is closed so that any
+        subsequent :meth:`read` raises :class:`ValueError`.
+
+        :param int bytes_in_frame: Plaintext bytes that would be encrypted in the next frame
+        :raises CustomMaximumValueExceeded: if the frame exceeds the declared cap
+        """
+        accounting = self._stream_accounting
+        if accounting is None or not accounting.active or not accounting.eligible:
+            return
+
+        declared_cap = accounting.declared_length
+        projected_bytes = self._bytes_encrypted + bytes_in_frame
+        if projected_bytes <= declared_cap:
+            return
+
+        _LOGGER.error(
+            "Frame with %d plaintext bytes would exceed declared source_length cap %d "
+            "(%d bytes already handed to the framing encryptor)",
+            bytes_in_frame,
+            declared_cap,
+            self._bytes_encrypted,
+        )
+        # Settle before closing: the rejected frame was never handed to the encryptor, so
+        # its bytes are not counted as used.  Settlement is idempotent if close() runs later.
+        self._settle_stream_byte_accounting()
+        # Closing flips the IO base into the closed state; the next read() then raises
+        # ValueError("I/O operation on closed file").
+        self.close()
+        raise CustomMaximumValueExceeded(
+            "Bytes in next frame would exceed stated source length estimate:\n"
+            "projected={projected:d} > estimated={estimated:d}".format(
+                projected=projected_bytes, estimated=declared_cap
+            )
+        )
 
     def _read_bytes(self, b):
         """Reads the requested number of bytes from a streaming message body.
@@ -852,8 +939,9 @@ class StreamEncryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
                 )
 
     def close(self):
-        """Closes out the stream."""
+        """Closes out the stream, settling any outstanding byte accounting exactly once."""
         _LOGGER.debug("Closing stream")
+        self._settle_stream_byte_accounting()
         super(StreamEncryptor, self).close()
 
 

@@ -154,6 +154,15 @@ class CryptoMaterialsCacheEntry(object):
         self.creation_time = time.time()
         self.bytes_encrypted = 0
         self.messages_encrypted = 0
+        # Bytes declared by active byte-accounted streams but not yet settled.
+        # Each active stream reserves its declared byte cap here; settlement moves
+        # the actually-encrypted bytes into ``bytes_encrypted`` and releases the
+        # reservation.  Message slots are consumed immediately when a stream starts
+        # (a message is counted from the moment its header encryption begins), so
+        # there is no separate message reservation counter.
+        self.reserved_bytes = 0
+        # Number of currently active byte-accounted stream leases bound to this entry.
+        self.active_stream_leases = 0
         self.valid = True
         self._lock = Lock()
 
@@ -182,7 +191,7 @@ class CryptoMaterialsCacheEntry(object):
 
         :rtype: bool
         """
-        if self.hints.lifetime is None:
+        if self.hints is None or self.hints.lifetime is None:
             return False
         return self.age > self.hints.lifetime
 
@@ -196,6 +205,86 @@ class CryptoMaterialsCacheEntry(object):
             super(CryptoMaterialsCacheEntry, self).__setattr__("messages_encrypted", self.messages_encrypted + 1)
             super(CryptoMaterialsCacheEntry, self).__setattr__(
                 "bytes_encrypted", self.bytes_encrypted + bytes_encrypted
+            )
+
+    def _quota_allows(self, additional_bytes, max_bytes_encrypted, max_messages_encrypted):
+        """Checks whether one more message and ``additional_bytes`` bytes (on top of the
+        bytes already used and the bytes currently reserved by active streams) fit within
+        the configured security limits.
+
+        Callers must hold ``self._lock``.
+
+        :param int additional_bytes: Bytes to account for in the new claim.
+        :param int max_bytes_encrypted: Maximum used-plus-reserved bytes allowed.
+        :param int max_messages_encrypted: Maximum used messages allowed.
+        :rtype: bool
+        """
+        if self.messages_encrypted + 1 > max_messages_encrypted:
+            return False
+        if self.bytes_encrypted + self.reserved_bytes + additional_bytes > max_bytes_encrypted:
+            return False
+        return True
+
+    def reserve_stream_usage(self, declared_bytes, max_bytes_encrypted, max_messages_encrypted):
+        """Atomically reserves a byte cap and one message slot for an accounting-enabled
+        stream against this entry.
+
+        The message slot is counted as used immediately (the message starts at header
+        encryption); the declared byte cap is held as a reservation until the stream
+        settles with the number of bytes actually handed to the framing encryptor.
+
+        :param int declared_bytes: Declared non-negative byte upper bound (``source_length``).
+        :param int max_bytes_encrypted: Maximum used-plus-reserved bytes allowed per entry.
+        :param int max_messages_encrypted: Maximum messages allowed per entry.
+        :rtype: bool
+        :returns: ``True`` if the reservation was admitted, ``False`` if the entry's quota
+            cannot accommodate the claim.
+        """
+        with self._lock:
+            if not self._quota_allows(declared_bytes, max_bytes_encrypted, max_messages_encrypted):
+                return False
+            super(CryptoMaterialsCacheEntry, self).__setattr__("messages_encrypted", self.messages_encrypted + 1)
+            super(CryptoMaterialsCacheEntry, self).__setattr__("reserved_bytes", self.reserved_bytes + declared_bytes)
+            super(CryptoMaterialsCacheEntry, self).__setattr__("active_stream_leases", self.active_stream_leases + 1)
+            return True
+
+    def record_direct_usage(self, plaintext_length, max_bytes_encrypted, max_messages_encrypted):
+        """Atomically records a direct ``get_encryption_materials`` call: one message and
+        ``plaintext_length`` bytes are counted immediately, sharing the same used-plus-
+        reserved quota as accounting-enabled streams.
+
+        :param int plaintext_length: Declared length of the plaintext for this direct call.
+        :param int max_bytes_encrypted: Maximum used-plus-reserved bytes allowed per entry.
+        :param int max_messages_encrypted: Maximum messages allowed per entry.
+        :rtype: bool
+        :returns: ``True`` if the usage was admitted, ``False`` if the entry's quota is full.
+        """
+        with self._lock:
+            if not self._quota_allows(plaintext_length, max_bytes_encrypted, max_messages_encrypted):
+                return False
+            super(CryptoMaterialsCacheEntry, self).__setattr__("messages_encrypted", self.messages_encrypted + 1)
+            super(CryptoMaterialsCacheEntry, self).__setattr__(
+                "bytes_encrypted", self.bytes_encrypted + plaintext_length
+            )
+            return True
+
+    def settle_stream_reservation(self, declared_bytes, actual_bytes):
+        """Settles one stream reservation: releases the reserved declared cap and records
+        the bytes actually encrypted.  Only the unused portion of the reservation is
+        returned to the entry's quota.
+
+        This method always mutates this specific entry object; a stream that outlives an
+        expiry, clear, or eviction therefore never touches a newer entry that happens to
+        share the same cache key.
+
+        :param int declared_bytes: The byte cap that was reserved at claim time.
+        :param int actual_bytes: Bytes actually handed to the framing encryptor.
+        """
+        with self._lock:
+            super(CryptoMaterialsCacheEntry, self).__setattr__("reserved_bytes", self.reserved_bytes - declared_bytes)
+            super(CryptoMaterialsCacheEntry, self).__setattr__("bytes_encrypted", self.bytes_encrypted + actual_bytes)
+            super(CryptoMaterialsCacheEntry, self).__setattr__(
+                "active_stream_leases", max(0, self.active_stream_leases - 1)
             )
 
     def invalidate(self):
