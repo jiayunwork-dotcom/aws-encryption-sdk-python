@@ -7,6 +7,24 @@ Unreleased
 
 Features
 -----------
+* feat: add ``wrapping_key_quorum`` to ``client.decrypt`` and
+  ``client.stream(mode="d")``.  The policy ``(n, (MasterKey, ...))`` names the
+  designated custodian MasterKey objects (identity ``(provider_id, key_id)``);
+  ``n`` must be a non-boolean integer in ``[1, len(keys)]`` and identities
+  must be unique.  When supplied it is the sole key source and cannot be combined
+  with ``key_provider``, ``keyring``, or ``materials_manager`` (all raise
+  ``ValueError``).  Each claimable ``(wrapped data key, MasterKey)`` combination
+  is attempted at most once per decryption; successful unwraps are grouped by
+  their plaintext data key, and a value is accepted only when at least ``n``
+  proofs form a group with distinct wrapped items and distinct wrapping keys
+  and the value authenticates the message header and passes the key commitment
+  check (when present).  A quorum-complete value that fails the header/commitment
+  gates is skipped while other values are still explored; with no qualifying
+  value ``DecryptKeyError`` is raised and a streaming decryptor stays failed
+  for all later ``.header``/``read()`` access without re-unwrapping.  The header
+  is read once (non-seekable inputs work) and frame/signature verification is
+  unchanged.  Omitting the parameter preserves the previous behavior.
+
 * feat: add ``stream_byte_accounting`` to ``CachingCryptoMaterialsManager``.
   When enabled (and only with a ``LocalCryptoMaterialsCache``), framed streaming
   encryption requests that explicitly declare ``source_length=N`` reserve ``N`` bytes

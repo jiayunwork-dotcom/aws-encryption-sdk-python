@@ -209,6 +209,19 @@ class EncryptionSDKClient(object):
             aws-cryptographic-material-providers library.
         :param int max_body_length: Maximum frame size (or content length for non-framed messages)
             in bytes to read from ciphertext message.
+        :param wrapping_key_quorum: Optional ``(n, (master_key, ...))`` policy requiring that
+            at least ``n`` distinct listed :class:`aws_encryption_sdk.key_providers.base.MasterKey`
+            custodians independently unwrap the same data key, with every wrapped item and
+            wrapping key used at most once per proof group, and that the resulting key
+            authenticates the message header (and passes the key commitment check when the
+            algorithm suite commits).  The listed objects are identified by
+            ``(provider_id, key_id)``; ``n`` must be a real integer (booleans are rejected)
+            in ``[1, len(master_key_list)]`` and identities must be unique.  When this policy
+            is supplied it is the sole key source: ``key_provider``, ``keyring``, and
+            ``materials_manager`` must all be omitted.  If no value satisfies the quorum and
+            header checks, :class:`aws_encryption_sdk.exceptions.DecryptKeyError` is raised.
+            Omit this parameter for the historical single-key-source decryption behavior.
+        :type wrapping_key_quorum: tuple(int, tuple of aws_encryption_sdk.key_providers.base.MasterKey)
         :returns: Tuple containing the decrypted plaintext and the message header object
         :rtype: tuple of bytes and :class:`aws_encryption_sdk.structures.MessageHeader`
         """
@@ -275,11 +288,17 @@ class EncryptionSDKClient(object):
             ...             pt_file.write(chunk)
 
         :param str mode: Type of streaming client to return (e/encrypt: encryptor, d/decrypt: decryptor)
-        :param **kwargs: All other parameters provided are passed to the appropriate Streaming client
+        :param **kwargs: All other parameters provided are passed to the appropriate Streaming client.
+            Decrypt modes (``"d"``/``"decrypt"``) additionally accept ``wrapping_key_quorum``, a
+            ``(n, (master_key, ...))`` custodian quorum policy with the same semantics as
+            :meth:`decrypt`; the stream's ``.header`` property and ``read()`` share one quorum
+            decision, and a failed decision is sticky for that stream.
         :returns: Streaming Encryptor or Decryptor, as requested
         :rtype: :class:`aws_encryption_sdk.streaming_client.StreamEncryptor`
             or :class:`aws_encryption_sdk.streaming_client.StreamDecryptor`
-        :raises ValueError: if supplied with an unsupported mode value
+        :raises ValueError: if supplied with an unsupported mode value, or if
+            ``wrapping_key_quorum`` is malformed, has duplicate identities, or is combined
+            with ``key_provider``, ``keyring``, or ``materials_manager``
         """
         self._set_config_kwargs("stream", kwargs)
         mode = kwargs.pop("mode")

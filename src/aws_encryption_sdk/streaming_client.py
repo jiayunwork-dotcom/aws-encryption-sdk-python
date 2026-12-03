@@ -19,6 +19,7 @@ from aws_encryption_sdk.exceptions import (
     ActionNotAllowedError,
     AWSEncryptionSDKClientError,
     CustomMaximumValueExceeded,
+    DecryptKeyError,
     MasterKeyProviderError,
     MaxEncryptedDataKeysExceeded,
     NotSupportedError,
@@ -29,7 +30,14 @@ from aws_encryption_sdk.internal.crypto.authentication import Signer, Verifier
 from aws_encryption_sdk.internal.crypto.data_keys import calculate_commitment_key, derive_data_encryption_key
 from aws_encryption_sdk.internal.crypto.encryption import Decryptor, Encryptor, decrypt
 from aws_encryption_sdk.internal.crypto.iv import non_framed_body_iv
-from aws_encryption_sdk.internal.defaults import FRAME_LENGTH, LINE_LENGTH, MAX_NON_FRAMED_SIZE, TYPE, VERSION
+from aws_encryption_sdk.internal.defaults import (
+    ENCODED_SIGNER_KEY,
+    FRAME_LENGTH,
+    LINE_LENGTH,
+    MAX_NON_FRAMED_SIZE,
+    TYPE,
+    VERSION,
+)
 from aws_encryption_sdk.internal.formatting.deserialize import (
     deserialize_footer,
     deserialize_frame,
@@ -54,6 +62,10 @@ from aws_encryption_sdk.internal.utils.commitment import (
     validate_commitment_policy_on_encrypt,
 )
 from aws_encryption_sdk.internal.utils.signature import SignaturePolicy, validate_signature_policy_on_decrypt
+from aws_encryption_sdk.internal.utils.wrapping_key_quorum import (
+    normalize_wrapping_key_quorum,
+    resolve_wrapping_key_quorum,
+)
 from aws_encryption_sdk.key_providers.base import MasterKeyProvider
 from aws_encryption_sdk.materials_managers import (
     DecryptionMaterialsRequest,
@@ -972,6 +984,11 @@ class DecryptorConfig(_ClientConfig):
     :param dict encryption_context: Dictionary defining encryption context to validate
             on decrypt. This is ONLY validated on decrypt if using a CMM
             from the aws-cryptographic-material-providers library.
+    :param wrapping_key_quorum: Optional ``(n, (MasterKey, ...))`` policy requiring ``n``
+            distinct designated custodian keys to produce the same authenticated data key;
+            when supplied it is the sole key source and excludes ``key_provider``,
+            ``keyring``, and ``materials_manager``.
+    :type wrapping_key_quorum: tuple(int, tuple(aws_encryption_sdk.key_providers.base.MasterKey))
     """
 
     max_body_length = attr.ib(
@@ -982,6 +999,32 @@ class DecryptorConfig(_ClientConfig):
         default=None,
         validator=attr.validators.optional(attr.validators.instance_of(dict)),
     )
+    wrapping_key_quorum = attr.ib(
+        hash=True,
+        default=None,
+    )
+
+    def __attrs_post_init__(self):
+        """Validates the wrapping-key quorum policy or normalizes the key source.
+
+        When ``wrapping_key_quorum`` is supplied it is the sole source of MasterKeys:
+        the policy list itself names the designated custodians, so combining it with
+        ``key_provider``, ``keyring``, or ``materials_manager`` is a configuration
+        error.  When it is omitted the parent configuration performs the historical
+        exactly-one key-source setup unchanged.
+        """
+        if self.wrapping_key_quorum is None:
+            super(DecryptorConfig, self).__attrs_post_init__()
+            return
+
+        # The MPL ``keyring`` field only exists when the MPL is installed.
+        keyring = getattr(self, "keyring", None)
+        if self.key_provider is not None or self.materials_manager is not None or keyring is not None:
+            raise ValueError(
+                "wrapping_key_quorum is the sole key source and cannot be specified together "
+                "with key_provider, keyring, or materials_manager"
+            )
+        self.wrapping_key_quorum = normalize_wrapping_key_quorum(self.wrapping_key_quorum)
 
 
 class StreamDecryptor(_EncryptionStream):  # pylint: disable=too-many-instance-attributes
@@ -1025,14 +1068,111 @@ class StreamDecryptor(_EncryptionStream):  # pylint: disable=too-many-instance-a
         """Prepares necessary initial values."""
         self.last_sequence_number = 0
         self.__unframed_bytes_read = 0
+        # Terminal failure of this stream's one wrapping-key quorum decision.  Once
+        # set, later ``.header``/``read()`` access re-raises it without re-reading the
+        # header or attempting any further unwraps.
+        self._quorum_failure = None
+        self._quorum_resolution = None
 
     def _prep_message(self):
         """Performs initial message setup."""
+        if self.config.wrapping_key_quorum is not None:
+            if self._quorum_failure is not None:
+                raise self._quorum_failure
+            self._read_quorum_header()
+            if self._header.content_type == ContentType.NO_FRAMING:
+                self._prep_non_framed()
+            self._message_prepped = True
+            return
+
         self._header, self.header_auth = self._read_header()
 
         if self._header.content_type == ContentType.NO_FRAMING:
             self._prep_non_framed()
         self._message_prepped = True
+
+    def _build_quorum_header_verifier(self, header):
+        """Builds the signature verifier for a quorum-decrypted header.
+
+        Quorum mode has no materials manager, so the verification key is loaded from
+        the authenticated encryption context exactly as the default CMM does for the
+        native decryption path.
+
+        :param header: Deserialized message header
+        :type header: aws_encryption_sdk.structures.MessageHeader
+        :returns: Configured :class:`~aws_encryption_sdk.internal.crypto.authentication.Verifier`,
+            or ``None`` for an unsigned algorithm suite
+        :raises SerializationError: if a signed suite has no verification key or an
+            unsigned suite carries one
+        """
+        encoded_verification_key = header.encryption_context.get(ENCODED_SIGNER_KEY, None)
+        if header.algorithm.signing_algorithm_info is None:
+            if encoded_verification_key is not None:
+                raise SerializationError("Signature verification key found in header for non-signed algorithm.")
+            return None
+        if encoded_verification_key is None:
+            raise SerializationError("No signature verification key found in header for signed algorithm.")
+        return Verifier.from_encoded_point(algorithm=header.algorithm, encoded_point=encoded_verification_key)
+
+    def _read_quorum_header(self):
+        """Reads the message header once and resolves the wrapping-key quorum.
+
+        The header and header authentication bytes are read from the source stream a
+        single time, so a non-rewindable input works; the quorum tally and the
+        header/commitment gates operate only on the parsed header objects and the
+        captured raw header bytes.  The accepted derived data key is installed on the
+        stream so the existing frame and signature verification rules apply unchanged.
+
+        :returns: Tuple containing the deserialized header and header auth objects
+        :rtype: tuple of aws_encryption_sdk.structures.MessageHeader
+            and aws_encryption_sdk.internal.structures.MessageHeaderAuthentication
+        :raises DecryptKeyError: if no quorum-qualified value authenticates the header
+        """
+        header, raw_header = deserialize_header(self.source_stream, self.config.max_encrypted_data_keys)
+        self.__unframed_bytes_read += len(raw_header)
+
+        validate_commitment_policy_on_decrypt(self.config.commitment_policy, header.algorithm)
+        validate_signature_policy_on_decrypt(self.config.signature_policy, header.algorithm)
+
+        if (
+            self.config.max_body_length is not None
+            and header.content_type == ContentType.FRAMED_DATA
+            and header.frame_length > self.config.max_body_length
+        ):
+            raise CustomMaximumValueExceeded(
+                "Frame Size in header found larger than custom value: {found:d} > {custom:d}".format(
+                    found=header.frame_length, custom=self.config.max_body_length
+                )
+            )
+
+        # Quorum mode never uses an MPL required-encryption-context CMM.
+        self._required_encryption_context = None
+        self.verifier = self._build_quorum_header_verifier(header)
+        if self.verifier is not None:
+            self.verifier.update(raw_header)
+
+        header_auth = deserialize_header_auth(
+            version=header.version, stream=self.source_stream, algorithm=header.algorithm, verifier=self.verifier
+        )
+
+        try:
+            resolution = resolve_wrapping_key_quorum(
+                policy=self.config.wrapping_key_quorum,
+                header=header,
+                header_auth=header_auth,
+                raw_header=raw_header,
+            )
+        except DecryptKeyError as error:
+            # Terminal decision for this stream: remember it so a repeated header/read
+            # access raises the same failure without any further unwrapping.
+            self._quorum_failure = error
+            raise
+
+        self._derived_data_key = resolution.derived_data_key
+        self._quorum_resolution = resolution
+        self._header = header
+        self.header_auth = header_auth
+        return header, header_auth
 
     def _create_decrypt_materials_request(self, header):
         """

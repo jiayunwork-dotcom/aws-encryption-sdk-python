@@ -8,6 +8,7 @@ Usage Guides
     :maxdepth: 1
 
     stream_byte_accounting
+    wrapping_key_quorum
 
 *******
 Modules
@@ -47,5 +48,6 @@ Modules
     aws_encryption_sdk.internal.str_ops
     aws_encryption_sdk.internal.structures
     aws_encryption_sdk.internal.utils
+    aws_encryption_sdk.internal.utils.wrapping_key_quorum
 
 .. include:: ../CHANGELOG.rst
